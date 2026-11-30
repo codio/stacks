@@ -94,6 +94,26 @@
         mode: '0644'
       register: mysql_codio_cnf
 
+    # Boxes created from the stack keep the datadir in the lower overlay layer, where close() of a
+    # read-only fd on InnoDB files returns EINVAL. The drop-in copies the datadir up before mysqld starts.
+    - name: Create mysql.service drop-in dir
+      ansible.builtin.file:
+        path: /etc/systemd/system/mysql.service.d
+        state: directory
+        mode: '0755'
+
+    - name: mysql.service drop-in that copies the datadir up before start
+      ansible.builtin.copy:
+        src: mysql-copy-up.conf
+        dest: /etc/systemd/system/mysql.service.d/codio.conf
+        mode: '0644'
+      register: mysql_dropin
+
+    - name: Reload systemd after the drop-in changed
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: mysql_dropin.changed
+
     - name: Install and start MySQL
       block:
         - name: Install MySQL
@@ -115,6 +135,17 @@
               - "'--innodb_flush_method=fsync' in mysqld_defaults.stdout_lines"
               - "'--innodb_use_native_aio=0' in mysqld_defaults.stdout_lines"
             fail_msg: /etc/mysql/conf.d/codio.cnf is not applied (is conf.d included by /etc/mysql/my.cnf?).
+
+        - name: Read mysql.service ExecStartPre
+          ansible.builtin.command:
+            argv: [systemctl, show, mysql, --property=ExecStartPre]
+          register: mysql_exec_start_pre
+          changed_when: false
+
+        - name: Fail if the copy-up drop-in is not applied
+          ansible.builtin.assert:
+            that: "'touch' in mysql_exec_start_pre.stdout"
+            fail_msg: "/etc/systemd/system/mysql.service.d/codio.conf is not applied: {{ mysql_exec_start_pre.stdout }}"
 
         - name: Restart MySQL when the InnoDB settings changed on an existing install
           ansible.builtin.service:
@@ -153,8 +184,8 @@
           ansible.builtin.fail:
             msg: >-
               MySQL install/start failed: {{ ansible_failed_result.msg | default('see the logs above') }}.
-              If the error log shows InnoDB "OS error 122", fsync on the rootfs is not enough and the
-              datadir has to move to the workspace (see LAMP-2604/playbook.yaml and LAMP-2604/readme.md).
+              If the error log shows InnoDB "OS error 122", see "Why innodb_flush_method = fsync" and
+              "Why the mysql.service drop-in" in LAMP-2604/readme.md.
 
     # Fresh Ubuntu MySQL 8.4 root uses auth_socket. auth_socket rejects TCP logins, so a successful
     # password login over TCP means the password is already set.

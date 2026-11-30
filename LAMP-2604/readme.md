@@ -35,4 +35,16 @@ Changed or dropped:
 
 The box rootfs is overlayfs on EFS. MySQL 8.4 defaults to `O_DIRECT`, which fails there with EINVAL, reported by InnoDB as "OS error 122" (100 + errno). MySQL 5.7 on the old VM used fsync with the same datadir and worked, so `files/mysql-codio.cnf` restores fsync and turns off native AIO. The file is installed before `mysql-server`, because the package's postinst initializes the datadir and starts the server.
 
-If MySQL still fails to start, the playbook prints `/var/log/mysql/error.log` and the `mysql.service` journal. If they show "OS error 122", the rootfs can't hold the datadir even with fsync. Then use the workspace-datadir approach from `LAMP-2604/`.
+If MySQL fails to start during the playbook, the playbook prints `/var/log/mysql/error.log` and the `mysql.service` journal.
+
+## Why the mysql.service drop-in
+
+On a box created from this stack (Codio "create stack"), the rootfs is an overlay. The stack image is the read-only lower layer (`/mnt/stacks/storage/<stack>/rootfs`), and the box's changes go to an upper layer on EFS. So `/var/lib/mysql` starts in the lower layer. There, `close()` of a read-only file descriptor on InnoDB files returns EINVAL. MySQL 8.4 opens `mysql.ibd` read-only at startup, so InnoDB aborts with:
+
+```
+[ERROR] [MY-012646] [InnoDB] File (unknown): 'close' returned OS error 122. Cannot continue operation
+```
+
+strace shows `openat("./mysql.ibd", O_RDONLY) = 6` and then `close(6) = -1 EINVAL`. Ordinary files in the image are not affected (`close()` on `/etc/os-release` works). MySQL 5.7 on the 18.04 stack was not affected because it opens `ibdata1` and `ib_logfile*` read-write first, which copies them to the upper layer.
+
+`files/mysql-copy-up.conf` is installed as `/etc/systemd/system/mysql.service.d/codio.conf`. Before mysqld starts, it runs `touch -c` on everything in `/var/lib/mysql` as root. Changing a file's metadata copies the whole file up to the EFS layer, where `close()` works. After the first start this step changes nothing, and if the platform fixes the overlay it becomes a no-op. The platform side (EINVAL from `close()` on lower-layer files) should be reported to the platform team.
