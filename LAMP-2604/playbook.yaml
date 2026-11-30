@@ -1,112 +1,282 @@
 ---
-- hosts: 127.0.0.1
+# Rebuilds the old Ubuntu 18.04 LAMP VM on Ubuntu 26.04.
+# Run inside the VM: sudo ansible-playbook playbook.yaml
+- name: LAMP stack (Apache, MySQL, PHP) ubuntu 26.04
+  hosts: 127.0.0.1
+  connection: local
   become: true
   vars:
     MySQL_root_pass: codio
+    # Same extensions as the old VM. php-json is gone: JSON is core since PHP 8.
+    php_packages:
+      - php
+      - libapache2-mod-php
+      - php-cli
+      - php-common
+      - php-curl
+      - php-gd
+      - php-intl
+      - php-mbstring
+      - php-mysql
+      - php-readline
+      - php-soap
+      - php-xml
+      - php-zip
+    # Installed only when apt has a candidate: xmlrpc left PHP core in 8.0, opcache is built in since 8.5.
+    php_optional_packages:
+      - php-opcache
+      - php-xmlrpc
+    # Old-VM PHP modules that no longer exist in PHP 8.
+    php_removed_modules:
+      - wddx
 
   tasks:
+    # ---------------------------------------------------------------- preflight
     - name: Fail if Ubuntu version is less than 26
-      fail:
+      ansible.builtin.fail:
         msg: "Ubuntu version must be 26 or higher"
       when: ansible_facts['distribution_major_version'] | int < 26
 
-    - apt: update_cache=yes
-    - apt: name=apache2 state=present
-    - name: Ensure apache2 is running
-      service:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+
+    # ---------------------------------------------------------------- Apache
+    - name: Install Apache
+      ansible.builtin.apt:
         name: apache2
-        state: started
-    - apache2_module: state=present name=rewrite
-    - action: copy src=ports.conf dest=/etc/apache2/ports.conf
-      notify: restart apache2
-    - name: Vhost update
-      action: copy
-        src=vhost.conf
-        dest=/etc/apache2/sites-available/000-default.conf
-      notify: restart apache2
-
-    - name: Create MySQL config dir
-      file:
-        path: /etc/mysql/conf.d
-        state: directory
-        mode: '0755'
-    - name: MySQL container-friendly InnoDB settings
-      copy:
-        src: mysql-codio.cnf
-        dest: /etc/mysql/conf.d/codio.cnf
-        mode: '0644'
-
-    - name: Install MySQL
-      apt:
-        name:
-          - mysql-server
-          - mysql-client
         state: present
 
-    - name: Ensure MySQL is running
-      service:
-        name: mysql
+    - name: Listen on 3000 and 9500 (old ports.conf)
+      ansible.builtin.copy:
+        src: ports.conf
+        dest: /etc/apache2/ports.conf
+        mode: '0644'
+      notify: Restart apache2
+
+    - name: Serve /home/codio/workspace (old 000-default.conf)
+      ansible.builtin.copy:
+        src: vhost.conf
+        dest: /etc/apache2/sites-available/000-default.conf
+        mode: '0644'
+      notify: Restart apache2
+
+    - name: Enable Apache modules the old VM had on top of the defaults
+      community.general.apache2_module:
+        name: "{{ item }}"
+        state: present
+      loop:
+        - rewrite
+        - status
+        - deflate
+      notify: Restart apache2
+
+    - name: Ensure Apache is running
+      ansible.builtin.service:
+        name: apache2
         state: started
         enabled: true
 
+    # ---------------------------------------------------------------- MySQL
+    # Old layout: stock datadir /var/lib/mysql and stock mysql.service. The InnoDB settings must be
+    # in place before mysql-server is installed, because its postinst initializes the datadir and
+    # starts the server.
+    - name: Create MySQL config dir
+      ansible.builtin.file:
+        path: /etc/mysql/conf.d
+        state: directory
+        mode: '0755'
+
+    - name: MySQL InnoDB settings (fsync instead of O_DIRECT)
+      ansible.builtin.copy:
+        src: mysql-codio.cnf
+        dest: /etc/mysql/conf.d/codio.cnf
+        mode: '0644'
+      register: mysql_codio_cnf
+
+    - name: Install and start MySQL
+      block:
+        - name: Install MySQL
+          ansible.builtin.apt:
+            name:
+              - mysql-server
+              - mysql-client
+            state: present
+
+        - name: Read effective mysqld options
+          ansible.builtin.command:
+            argv: [my_print_defaults, mysqld]
+          register: mysqld_defaults
+          changed_when: false
+
+        - name: Fail if the InnoDB settings are not applied
+          ansible.builtin.assert:
+            that:
+              - "'--innodb_flush_method=fsync' in mysqld_defaults.stdout_lines"
+              - "'--innodb_use_native_aio=0' in mysqld_defaults.stdout_lines"
+            fail_msg: /etc/mysql/conf.d/codio.cnf is not applied (is conf.d included by /etc/mysql/my.cnf?).
+
+        - name: Restart MySQL when the InnoDB settings changed on an existing install
+          ansible.builtin.service:
+            name: mysql
+            state: restarted
+          when: mysql_codio_cnf.changed
+
+        - name: Ensure MySQL is running
+          ansible.builtin.service:
+            name: mysql
+            state: started
+            enabled: true
+
+      rescue:
+        - name: Collect the MySQL error log
+          ansible.builtin.command:
+            argv: [tail, -n, '40', /var/log/mysql/error.log]
+          register: mysql_error_log
+          changed_when: false
+          failed_when: false
+
+        - name: Collect the mysql.service journal
+          ansible.builtin.command:
+            argv: [journalctl, -u, mysql, -n, '40', --no-pager]
+          register: mysql_journal
+          changed_when: false
+          failed_when: false
+
+        - name: Show MySQL logs
+          ansible.builtin.debug:
+            msg:
+              - "{{ mysql_error_log.stdout_lines | default([]) }}"
+              - "{{ mysql_journal.stdout_lines | default([]) }}"
+
+        - name: Fail with a hint
+          ansible.builtin.fail:
+            msg: >-
+              MySQL install/start failed: {{ ansible_failed_result.msg | default('see the logs above') }}.
+              If the error log shows InnoDB "OS error 122", fsync on the rootfs is not enough and the
+              datadir has to move to the workspace (see LAMP-2604/playbook.yaml and LAMP-2604/readme.md).
+
+    # Fresh Ubuntu MySQL 8.4 root uses auth_socket. auth_socket rejects TCP logins, so a successful
+    # password login over TCP means the password is already set.
+    - name: Check whether the MySQL root password is set
+      ansible.builtin.command:
+        argv: [mysql, --user=root, --protocol=tcp, --host=127.0.0.1, --batch, --execute=SELECT 1]
+      environment:
+        MYSQL_PWD: "{{ MySQL_root_pass }}"
+      register: mysql_root_probe
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    # mysql_native_password (used on the old VM) is disabled in MySQL 8.4.
     - name: Set MySQL root password
       ansible.builtin.command:
-        argv:
-          - mysql
-          - --user=root
-          - --protocol=socket
+        argv: [mysql, --user=root, --protocol=socket]
         stdin: >-
           ALTER USER 'root'@'localhost'
           IDENTIFIED WITH caching_sha2_password
           BY '{{ MySQL_root_pass | replace("'", "''") }}';
-        creates: /var/lib/mysql/.codio-root-password-configured
-      register: mysql_root_password
-    - name: Mark MySQL root password as configured
-      ansible.builtin.file:
-        path: /var/lib/mysql/.codio-root-password-configured
-        state: touch
-        mode: '0600'
-      when: mysql_root_password.changed
-    - apt: name=python3-mysqldb state=present update_cache=yes
-    
-    - name: Copy .my.cnf
-      copy: 
+      environment:
+        MYSQL_PWD: "{{ MySQL_root_pass }}"
+      when: mysql_root_probe.rc != 0
+      changed_when: true
+      no_log: true
+
+    - name: Install MySQL bindings for Python (old python-mysqldb)
+      ansible.builtin.apt:
+        name: python3-mysqldb
+        state: present
+
+    - name: Copy .my.cnf for codio
+      ansible.builtin.copy:
         src: my.cnf
         dest: /home/codio/.my.cnf
         owner: codio
         group: codio
         mode: '0600'
 
+    # ---------------------------------------------------------------- PHP
     - name: Install PHP and PHP extensions
-      apt:
-        name:
-          - php
-          - libapache2-mod-php
-          - php-mysql
-          - php-curl
-          - php-gd
-          - php-mbstring
-          - php-xml
-          - php-soap
-          - php-intl
-          - php-zip
-          - composer
+      ansible.builtin.apt:
+        name: "{{ php_packages }}"
         state: present
-      notify: restart apache2
+      notify: Restart apache2
 
-    # - name: Apply php fix `sudo pro fix CVE-2026-109619`
-    #   ansible.builtin.command:
-    #     cmd: pro fix CVE-2026-109619
+    - name: Check which optional PHP packages apt can install
+      ansible.builtin.command:
+        argv: [apt-cache, policy, "{{ item }}"]
+      loop: "{{ php_optional_packages }}"
+      register: php_optional_policy
+      changed_when: false
 
-    # - name: Install PHPXMLRPC library
-    #   become_user: codio
-    #   ansible.builtin.command:
-    #     cmd: composer require --no-interaction phpxmlrpc/phpxmlrpc
-    #     chdir: /home/codio/workspace
-    #     creates: /home/codio/workspace/vendor/phpxmlrpc/phpxmlrpc
+    - name: Pick the optional PHP packages that have an install candidate
+      ansible.builtin.set_fact:
+        php_optional_available: >-
+          {{ php_optional_policy.results
+             | selectattr('stdout', 'search', 'Candidate: (?!\(none\))')
+             | map(attribute='item') | list }}
+
+    - name: Install optional PHP packages
+      ansible.builtin.apt:
+        name: "{{ php_optional_available }}"
+        state: present
+      when: php_optional_available | length > 0
+      notify: Restart apache2
+
+    - name: Report optional PHP packages that are not available
+      ansible.builtin.debug:
+        msg: "Not available in apt, skipped: {{ php_optional_packages | difference(php_optional_available) | join(', ') }}"
+      when: php_optional_packages | difference(php_optional_available) | length > 0
+
+    # ---------------------------------------------------------------- verify
+    - name: Apply pending Apache restarts before checking
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check Apache config
+      ansible.builtin.command:
+        argv: [apache2ctl, configtest]
+      changed_when: false
+
+    - name: List loaded Apache modules
+      ansible.builtin.command:
+        argv: [apache2ctl, -M]
+      register: apache_modules
+      changed_when: false
+
+    - name: Fail if Apache does not run PHP like the old VM
+      ansible.builtin.assert:
+        that:
+          - "'php_module' in apache_modules.stdout"
+          - "'mpm_prefork_module' in apache_modules.stdout"
+          - "'rewrite_module' in apache_modules.stdout"
+        fail_msg: "Expected mod_php on mpm_prefork with mod_rewrite. Loaded: {{ apache_modules.stdout_lines }}"
+
+    - name: List PHP modules
+      ansible.builtin.command:
+        argv: [php, -m]
+      register: php_modules
+      changed_when: false
+
+    - name: Check codio's MySQL login and InnoDB flush method
+      ansible.builtin.command:
+        argv:
+          - mysql
+          - --defaults-extra-file=/home/codio/.my.cnf
+          - --protocol=tcp
+          - --host=127.0.0.1
+          - --batch
+          - --skip-column-names
+          - --execute=SELECT @@innodb_flush_method
+      register: mysql_flush_method
+      changed_when: false
+
+    - name: Fail if MySQL does not use fsync
+      ansible.builtin.assert:
+        that: mysql_flush_method.stdout | trim == 'fsync'
+        fail_msg: "innodb_flush_method is {{ mysql_flush_method.stdout }}, expected fsync"
 
   handlers:
-    - name: restart apache2
-      service:
+    - name: Restart apache2
+      ansible.builtin.service:
         name: apache2
         state: restarted

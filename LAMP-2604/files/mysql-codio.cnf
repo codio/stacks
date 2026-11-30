@@ -1,3 +1,6 @@
 [mysqld]
+# Managed by the LAMP-2604-from-old playbook.
+# MySQL 8.4 defaults to O_DIRECT. On the box's overlay/EFS rootfs that fails with EINVAL ("OS error 122").
+# MySQL 5.7 on the old 18.04 VM used fsync with the same datadir (/var/lib/mysql), so restore that behaviour.
 innodb_flush_method = fsync
 innodb_use_native_aio = 0
